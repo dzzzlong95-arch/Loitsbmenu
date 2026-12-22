@@ -1,0 +1,1140 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local okVIM, VirtualInputManager = pcall(function()
+	return game:GetService("VirtualInputManager")
+end)
+if not okVIM then VirtualInputManager = nil end
+
+local speed = 65
+local locked = false
+local camEnabled = false
+local autoBlockEnabled = false
+local autoDownslamEnabled = false
+local isBlocking = false
+local downslamCooldown = false
+local target
+local highlight
+local MIN_SPEED, MAX_SPEED, SPEED_STEP = 16, 400, 25
+local BOOST_FACTOR = 0.245
+local BLOCK_RANGE = 18
+local BLOCK_BUFFER = 4
+local ALLOW_SELF_LOCK = false
+local M1_GAP = 0.35
+local DOWNSLAM_JUMP_DELAY = 0.14
+local DOWNSLAM_COOLDOWN = 1.2
+
+local teamCheckEnabled = true
+local predictiveEnabled = true
+local hitboxEnabled = false
+local HITBOX_SIZE = 6
+local antiAFKEnabled = true
+local configLoaded = false
+
+local attackCache = {}
+local CONFIG_PATH = "loidz_tsb_config.json"
+
+local refreshStatus, setBlockState, doM1Click, aimCameraAt
+local nearestPlayer, triggerDownslam, isEnemyAttacking
+local applySpeed, predictPosition, clearHighlight, setLockUI
+local unlock, lockNearest, toggleLock, applyHitbox, resetHitbox
+
+local C = {
+	bg0        = Color3.fromRGB(6, 8, 14),
+	panel      = Color3.fromRGB(18, 21, 32),
+	panelHi    = Color3.fromRGB(26, 30, 44),
+	line       = Color3.fromRGB(255, 195, 110),
+	lineDim    = Color3.fromRGB(120, 95, 55),
+	accent     = Color3.fromRGB(255, 195, 110),
+	accentHot  = Color3.fromRGB(255, 130, 60),
+	text       = Color3.fromRGB(245, 240, 232),
+	textDim    = Color3.fromRGB(150, 155, 170),
+	ok         = Color3.fromRGB(70, 230, 150),
+	warn       = Color3.fromRGB(255, 190, 80),
+	danger     = Color3.fromRGB(255, 85, 105),
+	blue       = Color3.fromRGB(95, 200, 255),
+	purple     = Color3.fromRGB(185, 150, 255),
+	cyan       = Color3.fromRGB(90, 220, 220),
+	green      = Color3.fromRGB(80, 230, 130),
+	red        = Color3.fromRGB(255, 90, 110),
+	muted      = Color3.fromRGB(60, 65, 80),
+}
+
+local ATTACK_ANIM_PATTERNS = {
+	"punch", "attack", "hit", "combo", "slam", "dash", "kick",
+	"slash", "swing", "shot", "fire", "cast", "skill", "m1",
+	"strike", "sword", "blade", "clash", "down", "upper",
+	"jab", "cross", "hook", "heavy", "light", "special",
+}
+
+local function hasFileAPI()
+	return type(writefile) == "function" and type(readfile) == "function"
+end
+
+local function saveConfig()
+	if not hasFileAPI() then return end
+	local data = {
+		speed = speed, camEnabled = camEnabled, autoBlockEnabled = autoBlockEnabled,
+		autoDownslamEnabled = autoDownslamEnabled, teamCheckEnabled = teamCheckEnabled,
+		predictiveEnabled = predictiveEnabled, hitboxEnabled = hitboxEnabled,
+		antiAFKEnabled = antiAFKEnabled,
+	}
+	local ok, encoded = pcall(function() return HttpService:JSONEncode(data) end)
+	if ok then pcall(writefile, CONFIG_PATH, encoded) end
+end
+
+local function loadConfig()
+	if not hasFileAPI() then return end
+	local ok, content = pcall(readfile, CONFIG_PATH)
+	if not ok or not content then return end
+	local ok2, data = pcall(function() return HttpService:JSONDecode(content) end)
+	if ok2 and type(data) == "table" then
+		if type(data.speed) == "number" then speed = math.clamp(data.speed, MIN_SPEED, MAX_SPEED) end
+		if type(data.camEnabled) == "boolean" then camEnabled = data.camEnabled end
+		if type(data.autoBlockEnabled) == "boolean" then autoBlockEnabled = data.autoBlockEnabled end
+		if type(data.autoDownslamEnabled) == "boolean" then autoDownslamEnabled = data.autoDownslamEnabled end
+		if type(data.teamCheckEnabled) == "boolean" then teamCheckEnabled = data.teamCheckEnabled end
+		if type(data.predictiveEnabled) == "boolean" then predictiveEnabled = data.predictiveEnabled end
+		if type(data.hitboxEnabled) == "boolean" then hitboxEnabled = data.hitboxEnabled end
+		if type(data.antiAFKEnabled) == "boolean" then antiAFKEnabled = data.antiAFKEnabled end
+		configLoaded = true
+	end
+end
+
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and h then return h end
+	end
+	local okCore, cg = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and cg then
+		local okTest = pcall(function()
+			local f = Instance.new("Folder"); f.Parent = cg; f:Destroy()
+		end)
+		if okTest then return cg end
+	end
+	return LP:WaitForChild("PlayerGui")
+end
+
+local parentGui = getGuiParent()
+local old = parentGui:FindFirstChild("LOIDZ_HUB_V4")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LOIDZ_HUB_V4"
+gui.ResetOnSpawn = false
+gui.Parent = parentGui
+
+local function corner(obj, r)
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r); c.Parent = obj; return c
+end
+
+local function stroke(obj, color, t, tr)
+	local s = Instance.new("UIStroke")
+	s.Color = color; s.Thickness = t or 1.4; s.Transparency = tr or 0.15
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border; s.Parent = obj; return s
+end
+
+local function setStrokeBase(s, color, trans)
+	s:SetAttribute("baseColor", color)
+	s:SetAttribute("baseTrans", trans or 0.25)
+end
+
+local function grad2(obj, c1, c2, rot)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(c1, c2); g.Rotation = rot or 135; g.Parent = obj; return g
+end
+
+local function pulseStroke(s, minT, maxT, dur)
+	dur = dur or 1.4
+	task.spawn(function()
+		while s.Parent do
+			local info = TweenInfo.new(dur, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+			TweenService:Create(s, info, { Transparency = maxT }):Play()
+			task.wait(dur)
+			TweenService:Create(s, info, { Transparency = minT }):Play()
+			task.wait(dur)
+		end
+	end)
+end
+
+local function shimmerGrad(g, dur)
+	dur = dur or 3
+	task.spawn(function()
+		while g.Parent do
+			g.Rotation = 0
+			TweenService:Create(g, TweenInfo.new(dur, Enum.EasingStyle.Linear), { Rotation = 360 }):Play()
+			task.wait(dur)
+		end
+	end)
+end
+
+local function addHover(btn, baseStroke, hoverColor, hoverTrans)
+	btn.MouseEnter:Connect(function()
+		TweenService:Create(baseStroke, TweenInfo.new(0.15), {
+			Color = hoverColor or C.accent,
+			Transparency = hoverTrans or 0.05,
+		}):Play()
+	end)
+	btn.MouseLeave:Connect(function()
+		TweenService:Create(baseStroke, TweenInfo.new(0.2), {
+			Color = baseStroke:GetAttribute("baseColor") or C.line,
+			Transparency = baseStroke:GetAttribute("baseTrans") or 0.25,
+		}):Play()
+	end)
+end
+
+local main = Instance.new("Frame")
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Position = UDim2.fromScale(0.5, 0.5)
+main.Size = UDim2.fromOffset(330, 580)
+main.BackgroundColor3 = C.bg0
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 22)
+main.ClipsDescendants = true
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = main
+
+local function fitScale()
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
+	local sx = (vp.X - 16) / 330
+	local sy = (vp.Y - 16) / 580
+	local s = math.clamp(math.min(sx, sy), 0.35, 1)
+	uiScale.Scale = s
+end
+fitScale()
+
+if workspace.CurrentCamera then
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fitScale)
+end
+
+local mainGrad = Instance.new("UIGradient")
+mainGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(42, 26, 18)),
+	ColorSequenceKeypoint.new(0.4, Color3.fromRGB(18, 20, 30)),
+	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(6, 10, 20)),
+})
+mainGrad.Rotation = 135
+mainGrad.Parent = main
+
+local mainStroke = stroke(main, C.line, 2, 0.1)
+setStrokeBase(mainStroke, C.line, 0.1)
+
+local glowHalo = Instance.new("Frame")
+glowHalo.Size = UDim2.fromScale(1, 1)
+glowHalo.BackgroundTransparency = 1
+glowHalo.BorderSizePixel = 0
+glowHalo.Parent = main
+corner(glowHalo, 22)
+local glowHaloS = stroke(glowHalo, C.accent, 5, 0.8)
+glowHaloS.ApplyStrokeMode = Enum.ApplyStrokeMode.Outside
+pulseStroke(glowHaloS, 0.8, 0.55, 2)
+
+local bgShade = Instance.new("Frame")
+bgShade.Size = UDim2.fromScale(1, 1)
+bgShade.BackgroundColor3 = Color3.fromRGB(4, 6, 12)
+bgShade.BackgroundTransparency = 0.6
+bgShade.BorderSizePixel = 0
+bgShade.Parent = main
+corner(bgShade, 22)
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, -20, 0, 56)
+topBar.Position = UDim2.fromOffset(10, 10)
+topBar.BackgroundColor3 = C.panel
+topBar.BackgroundTransparency = 0.15
+topBar.BorderSizePixel = 0
+topBar.Parent = main
+corner(topBar, 16)
+local topStroke = stroke(topBar, C.line, 1.3, 0.5)
+setStrokeBase(topStroke, C.line, 0.5)
+grad2(topBar, Color3.fromRGB(30, 22, 18), Color3.fromRGB(14, 16, 26), 90)
+
+local avatar = Instance.new("Frame")
+avatar.Size = UDim2.fromOffset(40, 40)
+avatar.Position = UDim2.fromOffset(8, 8)
+avatar.BackgroundColor3 = Color3.fromRGB(45, 32, 24)
+avatar.BorderSizePixel = 0
+avatar.Parent = topBar
+corner(avatar, 12)
+grad2(avatar, Color3.fromRGB(80, 45, 25), Color3.fromRGB(30, 20, 15), 135)
+
+local avatarTxt = Instance.new("TextLabel")
+avatarTxt.Size = UDim2.fromScale(1, 1)
+avatarTxt.BackgroundTransparency = 1
+avatarTxt.Text = "L"
+avatarTxt.TextColor3 = C.accent
+avatarTxt.TextSize = 18
+avatarTxt.Font = Enum.Font.Code
+avatarTxt.Parent = avatar
+
+local avRing = Instance.new("Frame")
+avRing.Size = UDim2.fromOffset(40, 40)
+avRing.Position = UDim2.fromOffset(8, 8)
+avRing.BackgroundTransparency = 1
+avRing.BorderSizePixel = 0
+avRing.Parent = topBar
+corner(avRing, 12)
+local avRingS = stroke(avRing, C.accentHot, 2, 0.4)
+avRingS.ApplyStrokeMode = Enum.ApplyStrokeMode.Outside
+pulseStroke(avRingS, 0.4, 0.1, 1.6)
+
+local title = Instance.new("TextLabel")
+title.Position = UDim2.fromOffset(56, 8)
+title.Size = UDim2.new(1, -100, 0, 22)
+title.BackgroundTransparency = 1
+title.Text = "LOIDZ // TSB"
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = C.text
+title.TextSize = 18
+title.Font = Enum.Font.Code
+title.Parent = topBar
+
+local titleGrad = Instance.new("UIGradient")
+titleGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 240, 200)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 200, 120)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 240, 200)),
+})
+titleGrad.Rotation = 90
+titleGrad.Parent = title
+shimmerGrad(titleGrad, 4)
+
+local sub = Instance.new("TextLabel")
+sub.Position = UDim2.fromOffset(56, 30)
+sub.Size = UDim2.new(1, -100, 0, 18)
+sub.BackgroundTransparency = 1
+sub.Text = "IDLE // DRAG HEADER"
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.TextColor3 = C.accent
+sub.TextSize = 9
+sub.Font = Enum.Font.Code
+sub.Parent = topBar
+
+local closeX = Instance.new("TextButton")
+closeX.Size = UDim2.fromOffset(30, 30)
+closeX.Position = UDim2.new(1, -38, 0.5, -15)
+closeX.Text = "X"
+closeX.TextSize = 12
+closeX.Font = Enum.Font.Code
+closeX.TextColor3 = Color3.fromRGB(255, 190, 200)
+closeX.BackgroundColor3 = Color3.fromRGB(60, 18, 26)
+closeX.BorderSizePixel = 0
+closeX.AutoButtonColor = false
+closeX.Parent = topBar
+corner(closeX, 10)
+local closeStroke = stroke(closeX, C.danger, 1.3, 0.35)
+setStrokeBase(closeStroke, C.danger, 0.35)
+addHover(closeX, closeStroke, C.danger, 0.0)
+
+local function pillBtn(parent, text, pos, size, bg, edge)
+	local b = Instance.new("TextButton")
+	b.Position = pos; b.Size = size; b.Text = text; b.TextColor3 = C.text
+	b.TextSize = 12; b.Font = Enum.Font.Code; b.BackgroundColor3 = bg
+	b.BorderSizePixel = 0; b.AutoButtonColor = false; b.Parent = parent
+	b.ClipsDescendants = true
+	corner(b, 12)
+
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(bg:Lerp(Color3.new(1,1,1), 0.14), bg:Lerp(Color3.new(0,0,0), 0.28))
+	g.Rotation = 90; g.Parent = b
+
+	local s = stroke(b, edge, 1.4, 0.25)
+	setStrokeBase(s, edge, 0.25)
+	addHover(b, s, edge, 0.02)
+
+	b.MouseButton1Down:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.06), { BackgroundColor3 = bg:Lerp(Color3.new(1,1,1), 0.35) }):Play()
+	end)
+	b.MouseButton1Up:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = bg }):Play()
+	end)
+	return b, s
+end
+
+local function makeToggle(parent, pos, initial, onColor, offColor, callback)
+	local track = Instance.new("Frame")
+	track.Position = pos
+	track.Size = UDim2.fromOffset(48, 24)
+	track.BackgroundColor3 = initial and onColor or offColor
+	track.BorderSizePixel = 0
+	track.Parent = parent
+	corner(track, 12)
+	local s = stroke(track, initial and onColor or offColor, 1.3, 0.3)
+	setStrokeBase(s, initial and onColor or offColor, 0.3)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.Position = initial and UDim2.new(1, -22, 0.5, -9) or UDim2.new(0, 4, 0.5, -9)
+	knob.BackgroundColor3 = Color3.fromRGB(250, 250, 255)
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	corner(knob, 9)
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromScale(1, 1)
+	btn.BackgroundTransparency = 1
+	btn.Text = ""
+	btn.Parent = track
+
+	local state = initial
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		TweenService:Create(track, TweenInfo.new(0.18), {
+			BackgroundColor3 = state and onColor or offColor
+		}):Play()
+		TweenService:Create(knob, TweenInfo.new(0.22, Enum.EasingStyle.Back), {
+			Position = state and UDim2.new(1, -22, 0.5, -9) or UDim2.new(0, 4, 0.5, -9)
+		}):Play()
+		TweenService:Create(s, TweenInfo.new(0.18), {
+			Color = state and onColor or offColor
+		}):Play()
+		setStrokeBase(s, state and onColor or offColor, 0.3)
+		if callback then callback(state) end
+	end)
+	return track, btn, function() return state end
+end
+
+local function toggleRow(parent, pos, size, symbol, color, labelText, initial, onColor, offColor, callback)
+	local row = Instance.new("Frame")
+	row.Position = pos; row.Size = size
+	row.BackgroundColor3 = C.panel; row.BackgroundTransparency = 0.15
+	row.BorderSizePixel = 0; row.Parent = parent
+	corner(row, 11)
+	local rowStroke = stroke(row, color, 1.1, 0.55)
+	setStrokeBase(rowStroke, color, 0.55)
+	grad2(row, C.panelHi, Color3.fromRGB(14, 16, 26), 90)
+
+	local iconBox = Instance.new("Frame")
+	iconBox.Size = UDim2.fromOffset(26, 26)
+	iconBox.Position = UDim2.fromOffset(7, (size.Y.Offset - 26) / 2)
+	iconBox.BackgroundColor3 = color
+	iconBox.BackgroundTransparency = 0.78
+	iconBox.BorderSizePixel = 0
+	iconBox.Parent = row
+	corner(iconBox, 8)
+	stroke(iconBox, color, 1.2, 0.25)
+
+	local iconText = Instance.new("TextLabel")
+	iconText.Size = UDim2.fromScale(1, 1)
+	iconText.BackgroundTransparency = 1
+	iconText.Text = symbol
+	iconText.TextColor3 = color
+	iconText.TextSize = 13
+	iconText.Font = Enum.Font.Code
+	iconText.Parent = iconBox
+
+	local labelTxt = Instance.new("TextLabel")
+	labelTxt.Position = UDim2.fromOffset(40, 0)
+	labelTxt.Size = UDim2.new(1, -40 - 56, 1, 0)
+	labelTxt.BackgroundTransparency = 1
+	labelTxt.Text = labelText
+	labelTxt.TextXAlignment = Enum.TextXAlignment.Left
+	labelTxt.TextColor3 = C.text
+	labelTxt.TextSize = 11
+	labelTxt.Font = Enum.Font.Code
+	labelTxt.Parent = row
+
+	local track, btn, getState = makeToggle(row, UDim2.new(1, -54, 0.5, -12), initial, onColor, offColor, callback)
+	return row, getState
+end
+
+local camRow, camGet = toggleRow(main, UDim2.fromOffset(10, 74), UDim2.new(1, -20, 0, 38),
+	"◉", C.blue, "CAMLOCK", camEnabled, C.blue, C.muted,
+	function(state)
+		camEnabled = state
+		if not camEnabled and unlock then unlock() end
+		if refreshStatus then refreshStatus() end
+		saveConfig()
+	end)
+
+local speedPanel = Instance.new("Frame")
+speedPanel.Position = UDim2.fromOffset(10, 120)
+speedPanel.Size = UDim2.new(1, -20, 0, 110)
+speedPanel.BackgroundColor3 = C.panel
+speedPanel.BackgroundTransparency = 0.15
+speedPanel.BorderSizePixel = 0
+speedPanel.Parent = main
+corner(speedPanel, 14)
+local spStroke = stroke(speedPanel, C.line, 1.2, 0.45)
+setStrokeBase(spStroke, C.line, 0.45)
+grad2(speedPanel, C.panelHi, Color3.fromRGB(14, 16, 26), 90)
+
+local spIcon = Instance.new("Frame")
+spIcon.Size = UDim2.fromOffset(22, 22)
+spIcon.Position = UDim2.fromOffset(12, 9)
+spIcon.BackgroundColor3 = C.accent
+spIcon.BackgroundTransparency = 0.78
+spIcon.BorderSizePixel = 0
+spIcon.Parent = speedPanel
+corner(spIcon, 7)
+local spIconText = Instance.new("TextLabel")
+spIconText.Size = UDim2.fromScale(1, 1)
+spIconText.BackgroundTransparency = 1
+spIconText.Text = "»"
+spIconText.TextColor3 = C.accent
+spIconText.TextSize = 12
+spIconText.Font = Enum.Font.Code
+spIconText.Parent = spIcon
+
+local speedLbl = Instance.new("TextLabel")
+speedLbl.Position = UDim2.fromOffset(40, 9)
+speedLbl.Size = UDim2.new(1, -100, 0, 22)
+speedLbl.BackgroundTransparency = 1
+speedLbl.Text = "WALKSPEED // TURBO+"
+speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+speedLbl.TextColor3 = C.text
+speedLbl.TextSize = 10
+speedLbl.Font = Enum.Font.Code
+speedLbl.Parent = speedPanel
+
+local speedVal = Instance.new("TextLabel")
+speedVal.Position = UDim2.new(1, -70, 0, 6)
+speedVal.Size = UDim2.fromOffset(58, 26)
+speedVal.BackgroundTransparency = 1
+speedVal.Text = tostring(speed)
+speedVal.TextXAlignment = Enum.TextXAlignment.Right
+speedVal.TextColor3 = C.accent
+speedVal.TextSize = 20
+speedVal.Font = Enum.Font.Code
+speedVal.Parent = speedPanel
+
+local barBg = Instance.new("Frame")
+barBg.Position = UDim2.fromOffset(12, 40)
+barBg.Size = UDim2.new(1, -24, 0, 10)
+barBg.BackgroundColor3 = Color3.fromRGB(6, 8, 14)
+barBg.BorderSizePixel = 0
+barBg.Parent = speedPanel
+corner(barBg, 5)
+stroke(barBg, C.lineDim, 1, 0.6)
+
+local barFill = Instance.new("Frame")
+barFill.Size = UDim2.new((speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED), 0, 1, 0)
+barFill.BackgroundColor3 = C.accent
+barFill.BorderSizePixel = 0
+barFill.Parent = barBg
+corner(barFill, 5)
+grad2(barFill, C.accentHot, C.accent, 0)
+
+local minus = pillBtn(speedPanel, "−", UDim2.fromOffset(12, 66), UDim2.new(0.5, -18, 0, 36), Color3.fromRGB(78, 30, 24), C.accentHot)
+minus.TextSize = 20
+local plus = pillBtn(speedPanel, "+", UDim2.new(0.5, 6, 0, 66), UDim2.new(0.5, -18, 0, 36), Color3.fromRGB(22, 74, 48), C.ok)
+plus.TextSize = 20
+
+local blockRow, blockGet = toggleRow(main, UDim2.fromOffset(10, 236), UDim2.new(1, -20, 0, 36),
+	"▣", C.blue, "AUTO BLOCK", autoBlockEnabled, C.blue, C.muted,
+	function(state)
+		autoBlockEnabled = state
+		if not autoBlockEnabled and setBlockState then setBlockState(false) end
+		if refreshStatus then refreshStatus() end
+		saveConfig()
+	end)
+
+local downslamRow, dslGet = toggleRow(main, UDim2.fromOffset(10, 278), UDim2.new(1, -20, 0, 36),
+	"▼", C.accentHot, "AUTO DOWNSLAM", autoDownslamEnabled, C.accentHot, C.muted,
+	function(state)
+		autoDownslamEnabled = state
+		if refreshStatus then refreshStatus() end
+		saveConfig()
+	end)
+
+local lockBtn, lockStroke = pillBtn(main, "◎ LOCK TARGET", UDim2.fromOffset(10, 320), UDim2.new(0.66, -14, 0, 44), Color3.fromRGB(68, 20, 36), C.danger)
+local hideBtn, hideStroke = pillBtn(main, "○ HIDE", UDim2.new(0.66, 2, 0, 320), UDim2.new(0.34, -12, 0, 44), Color3.fromRGB(34, 28, 54), C.purple)
+
+local extraPanel = Instance.new("Frame")
+extraPanel.Position = UDim2.fromOffset(10, 370)
+extraPanel.Size = UDim2.new(1, -20, 0, 140)
+extraPanel.BackgroundColor3 = C.panel
+extraPanel.BackgroundTransparency = 0.15
+extraPanel.BorderSizePixel = 0
+extraPanel.Parent = main
+corner(extraPanel, 14)
+local exStroke = stroke(extraPanel, C.cyan, 1.1, 0.5)
+setStrokeBase(exStroke, C.5, 0.5)
+grad2(extraPanel, Color3.fromRGB(18, 26, 32), Color3.fromRGB(10, 14, 22), 90)
+
+local extraLbl = Instance.new("TextLabel")
+extraLbl.Position = UDim2.fromOffset(12, 6)
+extraLbl.Size = UDim2.new(1, -24, 0, 14)
+extraLbl.BackgroundTransparency = 1
+extraLbl.Text = "▤ MODULES // EXTRAS"
+extraLbl.TextXAlignment = Enum.TextXAlignment.Left
+extraLbl.TextColor3 = C.cyan
+extraLbl.TextSize = 9
+extraLbl.Font = Enum.Font.Code
+extraLbl.Parent = extraPanel
+
+local function smallToggle(pos, symbol, color, labelText, initial, onColor, callback)
+	local row = Instance.new("Frame")
+	row.Position = pos
+	row.Size = UDim2.new(0.5, -8, 0, 34)
+	row.BackgroundColor3 = C.panelHi
+	row.BackgroundTransparency = 0.3
+	row.BorderSizePixel = 0
+	row.Parent = extraPanel
+	corner(row, 9)
+	local rs = stroke(row, color, 1.1, 0.55)
+	setStrokeBase(rs, color, 0.55)
+
+	local iconBox = Instance.new("Frame")
+	iconBox.Size = UDim2.fromOffset(22, 22)
+	iconBox.Position = UDim2.fromOffset(5, 6)
+	iconBox.BackgroundColor3 = color
+	iconBox.BackgroundTransparency = 0.78
+	iconBox.BorderSizePixel = 0
+	iconBox.Parent = row
+	corner(iconBox, 6)
+
+	local iconText = Instance.new("TextLabel")
+	iconText.Size = UDim2.fromScale(1, 1)
+	iconText.BackgroundTransparency = 1
+	iconText.Text = symbol
+	iconText.TextColor3 = color
+	iconText.TextSize = 11
+	iconText.Font = Enum.Font.Code
+	iconText.Parent = iconBox
+
+	local labelTxt = Instance.new("TextLabel")
+	labelTxt.Position = UDim2.fromOffset(32, 0)
+	labelTxt.Size = UDim2.new(1, -32 - 52, 1, 0)
+	labelTxt.BackgroundTransparency = 1
+	labelTxt.Text = labelText
+	labelTxt.TextXAlignment = Enum.TextXAlignment.Left
+	labelTxt.TextColor3 = C.text
+	labelTxt.TextSize = 9
+	labelTxt.Font = Enum.Font.Code
+	labelTxt.Parent = row
+
+	local track, btn, getState = makeToggle(row, UDim2.new(1, -50, 0.5, -12), initial, onColor, C.muted, callback)
+	return row, getState
+end
+
+local teamRow, teamGet = smallToggle(UDim2.fromOffset(8, 24), "◈", C.cyan, "TEAM", teamCheckEnabled, C.cyan, function(s) teamCheckEnabled = s; if refreshStatus then refreshStatus() end; saveConfig() end)
+local predRow, predGet = smallToggle(UDim2.new(0.5, 0, 0, 24), "◇", C.cyan, "PREDICT", predictiveEnabled, C.cyan, function(s) predictiveEnabled = s; saveConfig() end)
+local hitRow, hitGet = smallToggle(UDim2.fromOffset(8, 62), "▢", C.cyan, "HITBOX", hitboxEnabled, C.cyan, function(s)
+	hitboxEnabled = s
+	if s and applyHitbox then applyHitbox() elseif not s and resetHitbox then resetHitbox() end
+	if refreshStatus then refreshStatus() end
+	saveConfig()
+end)
+local afkRow, afkGet = smallToggle(UDim2.new(0.5, 0, 0, 62), "◌", C.cyan, "ANTI-AFK", antiAFKEnabled, C.cyan, function(s) antiAFKEnabled = s; saveConfig() end)
+
+local saveBtn = pillBtn(extraPanel, "↧ SAVE", UDim2.fromOffset(8, 100), UDim2.new(0.5, -10, 0, 32), Color3.fromRGB(30, 42, 60), C.blue)
+local loadBtn = pillBtn(extraPanel, "↥ LOAD", UDim2.new(0.5, 2, 0, 100), UDim2.new(0.5, -10, 0, 32), Color3.fromRGB(30, 42, 60), C.blue)
+
+local statusBar = Instance.new("Frame")
+statusBar.Position = UDim2.fromOffset(10, 518)
+statusBar.Size = UDim2.new(1, -20, 0, 50)
+statusBar.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
+statusBar.BackgroundTransparency = 0.15
+statusBar.BorderSizePixel = 0
+statusBar.Parent = main
+corner(statusBar, 11)
+stroke(statusBar, C.lineDim, 1, 0.55)
+
+local statusDot = Instance.new("Frame")
+statusDot.Size = UDim2.fromOffset(9, 9)
+statusDot.Position = UDim2.fromOffset(12, 20)
+statusDot.BackgroundColor3 = C.accent
+statusDot.BorderSizePixel = 0
+statusDot.Parent = statusBar
+corner(statusDot, 5)
+
+local dotHalo = Instance.new("Frame")
+dotHalo.Size = UDim2.fromOffset(9, 9)
+dotHalo.Position = UDim2.fromOffset(12, 20)
+dotHalo.BackgroundTransparency = 1
+dotHalo.BorderSizePixel = 0
+dotHalo.Parent = statusBar
+corner(dotHalo, 5)
+local dotHaloS = stroke(dotHalo, C.accent, 2, 0.5)
+dotHaloS.ApplyStrokeMode = Enum.ApplyStrokeMode.Outside
+pulseStroke(dotHaloS, 0.5, 0.15, 1.2)
+
+local statusText = Instance.new("TextLabel")
+statusText.Position = UDim2.fromOffset(32, 2)
+statusText.Size = UDim2.new(1, -44, 0, 24)
+statusText.BackgroundTransparency = 1
+statusText.Text = "IDLE // DRAG HEADER"
+statusText.TextXAlignment = Enum.TextXAlignment.Left
+statusText.TextColor3 = C.textDim
+statusText.TextSize = 10
+statusText.Font = Enum.Font.Code
+statusText.Parent = statusBar
+
+local subStatus = Instance.new("TextLabel")
+subStatus.Position = UDim2.fromOffset(12, 26)
+subStatus.Size = UDim2.new(1, -24, 0, 18)
+subStatus.BackgroundTransparency = 1
+subStatus.Text = "READY"
+subStatus.TextXAlignment = Enum.TextXAlignment.Left
+subStatus.TextColor3 = C.textDim
+subStatus.TextSize = 9
+subStatus.Font = Enum.Font.Code
+subStatus.Parent = statusBar
+
+local menuToggle = Instance.new("TextButton")
+menuToggle.Size = UDim2.fromOffset(110, 42)
+menuToggle.Position = UDim2.new(0, 12, 0.5, -21)
+menuToggle.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+menuToggle.BorderSizePixel = 0
+menuToggle.AutoButtonColor = false
+menuToggle.Text = "≡ LOIDZ"
+menuToggle.TextColor3 = C.accent
+menuToggle.TextSize = 13
+menuToggle.Font = Enum.Font.Code
+menuToggle.Parent = gui
+corner(menuToggle, 14)
+local toggleStroke = stroke(menuToggle, C.line, 1.6, 0.15)
+setStrokeBase(toggleStroke, C.line, 0.15)
+addHover(menuToggle, toggleStroke, C.accent, 0.0)
+grad2(menuToggle, Color3.fromRGB(26, 20, 16), Color3.fromRGB(14, 16, 26), 90)
+
+local lockDock = Instance.new("Frame")
+lockDock.Size = UDim2.fromOffset(130, 48)
+lockDock.Position = UDim2.new(1, -142, 1, -58)
+lockDock.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+lockDock.BorderSizePixel = 0
+lockDock.Parent = gui
+corner(lockDock, 16)
+local dockStroke = stroke(lockDock, C.danger, 1.6, 0.15)
+setStrokeBase(dockStroke, C.danger, 0.15)
+grad2(lockDock, Color3.fromRGB(28, 14, 20), Color3.fromRGB(14, 16, 26), 90)
+
+local lockDragHandle = Instance.new("TextLabel")
+lockDragHandle.Size = UDim2.fromOffset(30, 48)
+lockDragHandle.Position = UDim2.fromOffset(0, 0)
+lockDragHandle.BackgroundTransparency = 1
+lockDragHandle.Text = "::"
+lockDragHandle.TextColor3 = C.accent
+lockDragHandle.TextSize = 13
+lockDragHandle.Font = Enum.Font.Code
+lockDragHandle.Parent = lockDock
+
+local floatingLock = Instance.new("TextButton")
+floatingLock.Size = UDim2.new(1, -32, 1, -8)
+floatingLock.Position = UDim2.fromOffset(30, 4)
+floatingLock.Text = "◎ LOCK"
+floatingLock.TextColor3 = C.text
+floatingLock.TextSize = 12
+floatingLock.Font = Enum.Font.Code
+floatingLock.BackgroundColor3 = Color3.fromRGB(68, 20, 36)
+floatingLock.BorderSizePixel = 0
+floatingLock.AutoButtonColor = false
+floatingLock.Parent = lockDock
+corner(floatingLock, 12)
+
+local function drag(frame, handle)
+	local dragging, moved = false, false
+	local activeInput = nil
+	local startPos, startInput
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, false
+			activeInput = input
+			startInput, startPos = input.Position, frame.Position
+		end
+	end)
+	handle.InputEnded:Connect(function(input)
+		if input == activeInput then dragging = false; activeInput = nil end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == activeInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			if d.Magnitude > 5 then moved = true end
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	return function() local r = moved; moved = false; return r end
+end
+
+drag(main, topBar)
+local menuDragged = drag(menuToggle, menuToggle)
+drag(lockDock, lockDragHandle)
+
+local function getHum(p)
+	local c = p and p.Character
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot(p)
+	local c = p and p.Character
+	return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart)
+end
+
+local function sameTeam(p)
+	if not teamCheckEnabled then return false end
+	if not LP.Team then return false end
+	return p.Team == LP.Team
+end
+
+refreshStatus = function()
+	local tags = {}
+	if camEnabled then table.insert(tags, "CAM") end
+	if autoBlockEnabled then table.insert(tags, isBlocking and "BLK!" or "BLK") end
+	if autoDownslamEnabled then table.insert(tags, "DSL") end
+	if hitboxEnabled then table.insert(tags, "HB") end
+	if locked and target then table.insert(tags, target.Name) end
+	local txt = (#tags > 0 and table.concat(tags, " | ") or "IDLE") .. " // DRAG HEADER"
+	statusText.Text = txt
+	sub.Text = txt
+
+	local dotColor = C.accent
+	if #tags == 0 then dotColor = C.textDim
+	elseif isBlocking then dotColor = C.blue
+	elseif locked then dotColor = C.danger
+	elseif camEnabled then dotColor = C.ok
+	elseif hitboxEnabled then dotColor = C.cyan
+	end
+	TweenService:Create(statusDot, TweenInfo.new(0.15), { BackgroundColor3 = dotColor }):Play()
+	TweenService:Create(dotHaloS, TweenInfo.new(0.15), { Color = dotColor }):Play()
+	statusText.TextColor3 = dotColor
+end
+
+setBlockState = function(state)
+	if isBlocking == state then return end
+	isBlocking = state
+	if VirtualInputManager then
+		local ok = pcall(function()
+			VirtualInputManager:SendKeyEvent(state, Enum.KeyCode.F, false, game)
+		end)
+		if ok then refreshStatus(); return end
+	end
+	if state and type(keypress) == "function" then pcall(keypress, 0x46)
+	elseif not state and type(keyrelease) == "function" then pcall(keyrelease, 0x46) end
+	refreshStatus()
+end
+
+doM1Click = function()
+	if VirtualInputManager then
+		local ok = pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+			task.wait(0.03)
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+		end)
+		if ok then return true end
+	end
+	if type(mouse1click) == "function" then
+		local ok = pcall(mouse1click)
+		if ok then return true end
+	end
+	return false
+end
+
+aimCameraAt = function(pos)
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local camPos = cam.CFrame.Position
+	local dir = pos - camPos
+	if dir.Magnitude < 0.5 then return end
+	cam.CFrame = CFrame.lookAt(camPos, pos)
+end
+
+nearestPlayer = function()
+	local myRoot = getRoot(LP)
+	local best, dist = nil, math.huge
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP and not sameTeam(p) then
+			local h = getHum(p); local r = getRoot(p)
+			if h and r and h.Health > 0 then
+				if myRoot then
+					local d = (r.Position - myRoot.Position).Magnitude
+					if d < dist then best, dist = p, d end
+				else best = p; break end
+			end
+		end
+	end
+	if not best and ALLOW_SELF_LOCK then
+		local h = getHum(LP)
+		if h and h.Health > 0 then best = LP end
+	end
+	return best
+end
+
+triggerDownslam = function()
+	if downslamCooldown then return end
+	downslamCooldown = true
+	task.spawn(function()
+		local hum = getHum(LP); local myRoot = getRoot(LP)
+		if not hum or hum.Health <= 0 or not myRoot then
+			task.wait(0.3); downslamCooldown = false; return
+		end
+		local aimPos = nil
+		if locked and target then
+			local tRoot = getRoot(target); local tHum = getHum(target)
+			if tRoot and tHum and tHum.Health > 0 then
+				aimPos = tRoot.Position + Vector3.new(0, -2, 0)
+			end
+		else
+			local near = nearestPlayer()
+			if near then
+				local tRoot = getRoot(near); local tHum = getHum(near)
+				if tRoot and tHum and tHum.Health > 0 then
+					if (tRoot.Position - myRoot.Position).Magnitude <= 22 then
+						aimPos = tRoot.Position + Vector3.new(0, -2, 0)
+					end
+				end
+			end
+		end
+		if not aimPos then task.wait(0.3); downslamCooldown = false; return end
+
+		for i = 1, 3 do
+			aimCameraAt(aimPos)
+			doM1Click()
+			task.wait(M1_GAP)
+		end
+
+		hum.Jump = true
+		task.wait(DOWNSLAM_JUMP_DELAY)
+		aimCameraAt(aimPos)
+		task.wait(0.03)
+		aimCameraAt(aimPos)
+		doM1Click()
+
+		task.wait(DOWNSLAM_COOLDOWN)
+		downslamCooldown = false
+	end)
+end
+
+isEnemyAttacking = function(p)
+	local c = p and p.Character
+	if not c then return false end
+	local attrs = c:GetAttributes()
+	for k, v in pairs(attrs) do
+		if v == true then
+			local lk = string.lower(k)
+			for _, pat in ipairs({"attack", "combo", "using", "action", "busy", "moveset", "stun"}) do
+				if lk:find(pat) then attackCache[p] = os.clock(); return true end
+			end
+		end
+	end
+	local h = getHum(p)
+	local animator = h and h:FindFirstChildOfClass("Animator")
+	if animator then
+		local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+		if ok and tracks then
+			for _, track in ipairs(tracks) do
+				local n = string.lower(track.Name or "")
+				if n ~= "" then
+					for _, pat in ipairs(ATTACK_ANIM_PATTERNS) do
+						if n:find(pat) then attackCache[p] = os.clock(); return true end
+					end
+				end
+			end
+		end
+	end
+	local cached = attackCache[p]
+	if cached and (os.clock() - cached) < 0.35 then return true end
+	return false
+end
+
+applySpeed = function()
+	local myHum = getHum(LP)
+	if myHum then
+		pcall(function()
+			if myHum.WalkSpeed ~= speed then myHum.WalkSpeed = speed end
+		end)
+	end
+	speedVal.Text = tostring(speed)
+	barFill.Size = UDim2.new((speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED), 0, 1, 0)
+end
+
+predictPosition = function(p)
+	local root = getRoot(p)
+	if not root then return nil end
+	if not predictiveEnabled then return root.Position end
+	return root.Position + root.AssemblyLinearVelocity * 0.12
+end
+
+clearHighlight = function()
+	if highlight then highlight:Destroy() highlight = nil end
+end
+
+setLockUI = function(state, label)
+	lockBtn.Text = label or (state and "◎ UNLOCK" or "◎ LOCK TARGET")
+	lockBtn.BackgroundColor3 = state and Color3.fromRGB(215, 36, 76) or Color3.fromRGB(68, 20, 36)
+	floatingLock.Text = label or (state and "◎ UNLOCK" or "◎ LOCK")
+	floatingLock.BackgroundColor3 = state and Color3.fromRGB(215, 36, 76) or Color3.fromRGB(68, 20, 36)
+	dockStroke.Color = state and Color3.fromRGB(255, 210, 90) or Color3.fromRGB(255, 95, 135)
+	mainStroke.Color = state and Color3.fromRGB(255, 75, 115) or Color3.fromRGB(255, 180, 75)
+	refreshStatus()
+end
+
+unlock = function()
+	locked = false; target = nil; clearHighlight(); setLockUI(false)
+end
+
+lockNearest = function()
+	local found = nearestPlayer()
+	if not found then
+		unlock(); lockBtn.Text = "◎ NO TGT"; floatingLock.Text = "◎ NO TGT"
+		task.delay(1, function() if not locked then setLockUI(false) end end)
+		return
+	end
+	target = found; locked = true
+	setLockUI(true); clearHighlight()
+	if target.Character then
+		pcall(function()
+			highlight = Instance.new("Highlight")
+			highlight.FillColor = Color3.fromRGB(255, 35, 75)
+			highlight.FillTransparency = 0.55
+			highlight.OutlineColor = Color3.fromRGB(255, 225, 120)
+			highlight.Parent = target.Character
+		end)
+	end
+end
+
+toggleLock = function()
+	if locked then unlock() else lockNearest() end
+end
+
+applyHitbox = function()
+	if not hitboxEnabled then return end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP and not sameTeam(p) then
+			local c = p.Character
+			local hrp = c and c:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				pcall(function()
+					hrp.Size = Vector3.new(HITBOX_SIZE, HITBOX_SIZE, HITBOX_SIZE)
+					hrp.Transparency = 0.7
+					hrp.CanCollide = false
+				end)
+			end
+		end
+	end
+end
+
+resetHitbox = function()
+	for _, p in ipairs(Players:GetPlayers()) do
+		local c = p.Character
+		local hrp = c and c:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			pcall(function()
+				hrp.Size = Vector3.new(2, 2, 1)
+				hrp.Transparency = 1
+				hrp.CanCollide = true
+			end)
+		end
+	end
+end
+
+minus.MouseButton1Click:Connect(function()
+	speed = math.max(MIN_SPEED, speed - SPEED_STEP)
+	applySpeed(); saveConfig()
+	local t = speedVal.TextSize
+	speedVal.TextSize = t + 3
+	TweenService:Create(speedVal, TweenInfo.new(0.15, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { TextSize = t }):Play()
+end)
+
+plus.MouseButton1Click:Connect(function()
+	speed = math.min(MAX_SPEED, speed + SPEED_STEP)
+	applySpeed(); saveConfig()
+	local t = speedVal.TextSize
+	speedVal.TextSize = t + 3
+	TweenService:Create(speedVal, TweenInfo.new(0.15, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { TextSize = t }):Play()
+end)
+
+lockBtn.MouseButton1Click:Connect(toggleLock)
+floatingLock.MouseButton1Click:Connect(toggleLock)
+
+saveBtn.MouseButton1Click:Connect(function()
+	if not hasFileAPI() then return end
+	saveConfig()
+end)
+
+loadBtn.MouseButton1Click:Connect(function()
+	if not hasFileAPI() then return end
+	loadConfig(); applySpeed()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if autoDownslamEnabled and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+		triggerDownslam()
+	end
+end)
+
+closeX.MouseButton1Click:Connect(function() main.Visible = false end)
+hideBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+menuToggle.MouseButton1Click:Connect(function()
+	if menuDragged() then return end
+	main.Visible = not main.Visible
+end)
+
+LP.CharacterAdded:Connect(function()
+	setBlockState(false); task.defer(applySpeed)
+	fitScale()
+	if hitboxEnabled then task.delay(1, applyHitbox) end
+end)
+
+Players.PlayerAdded:Connect(function(p)
+	p.CharacterAdded:Connect(function()
+		if hitboxEnabled then task.delay(1, applyHitbox) end
+	end)
+end)
+
+RunService.Stepped:Connect(function() applySpeed() end)
+
+RunService.Heartbeat:Connect(function(dt)
+	local hum = getHum(LP); local root = getRoot(LP)
+	if hum and root and speed > 50 and hum.MoveDirection.Magnitude > 0 then
+		local extra = math.min((speed - 50) * BOOST_FACTOR, 60) * dt
+		pcall(function() root.CFrame = root.CFrame + hum.MoveDirection.Unit * extra end)
+	end
+	if hitboxEnabled then applyHitbox() end
+	if autoBlockEnabled and root then
+		local danger = false
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP and not sameTeam(p) then
+				local pRoot = getRoot(p); local pHum = getHum(p)
+				if pRoot and pHum and pHum.Health > 0 then
+					local dist = (pRoot.Position - root.Position).Magnitude
+					if dist <= BLOCK_RANGE + BLOCK_BUFFER and isEnemyAttacking(p) then
+						danger = true
+						if dist <= BLOCK_RANGE then break end
+					end
+				end
+			end
+		end
+		setBlockState(danger)
+	elseif isBlocking then
+		setBlockState(false)
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	if not locked then return end
+	local tHum = getHum(target); local root = getRoot(target)
+	if not target or not target.Parent or not tHum or tHum.Health <= 0 or not root then
+		unlock(); return
+	end
+	if camEnabled and workspace.CurrentCamera then
+		local aimPos = predictPosition(target) or root.Position
+		workspace.CurrentCamera.CFrame = CFrame.lookAt(workspace.CurrentCamera.CFrame.Position, aimPos)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(55)
+		if antiAFKEnabled and VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.wait(0.05)
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			end)
+		end
+	end
+end)
+
+applySpeed()
+refreshStatus()
