@@ -1,0 +1,530 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local speed = 8
+local SPEED_STEP = 1
+local SPEED_MULTIPLIER = 5
+local MIN_SPEED, MAX_SPEED = 8, 400
+local locked = false
+local camEnabled = false
+local fpsBoostEnabled = false
+local fullbrightEnabled = false
+local hitboxEnabled = false
+local HITBOX_SIZE = 8
+local lockRange = 500
+local target
+local savedLighting = nil
+
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and h then return h end
+	end
+	local okCore, cg = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and cg then
+		local okTest = pcall(function()
+			local f = Instance.new("Folder"); f.Parent = cg; f:Destroy()
+		end)
+		if okTest then return cg end
+	end
+	return LP:WaitForChild("PlayerGui")
+end
+
+local parentGui = getGuiParent()
+
+for _, g in ipairs(parentGui:GetChildren()) do
+	if g:IsA("ScreenGui") and (g.Name == "LOIDZ_HUB_V2" or g.Name == "LOIDZ_HUB_V3" or g.Name == "LOIDZ_MINIMAL") then
+		g:Destroy()
+	end
+end
+for _, folderName in ipairs({"LOIDZ_HUB_V3_VISUALS", "LOIDZ_HUB_V2_VISUALS"}) do
+	local oldVis = workspace:FindFirstChild(folderName)
+	if oldVis then oldVis:Destroy() end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LOIDZ_MINIMAL"
+gui.ResetOnSpawn = false
+gui.Parent = parentGui
+
+local function corner(o, r)
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r); c.Parent = o
+end
+
+local function stroke(o, col, t, tr)
+	local s = Instance.new("UIStroke")
+	s.Color = col; s.Thickness = t or 1.4; s.Transparency = tr or 0.15
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border; s.Parent = o
+	return s
+end
+
+local function grad(o, c1, c2, rot)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(c1, c2); g.Rotation = rot or 135; g.Parent = o
+end
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(300, 370)
+main.Position = UDim2.new(0.5, -150, 0.5, -185)
+main.BackgroundColor3 = Color3.fromRGB(11, 13, 20)
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 18)
+local mainStroke = stroke(main, Color3.fromRGB(255, 180, 75), 1.8, 0.15)
+grad(main, Color3.fromRGB(34, 20, 14), Color3.fromRGB(9, 13, 24), 135)
+
+local bgShade = Instance.new("Frame")
+bgShade.Size = UDim2.fromScale(1, 1)
+bgShade.BackgroundColor3 = Color3.fromRGB(7, 9, 15)
+bgShade.BackgroundTransparency = 0.52
+bgShade.BorderSizePixel = 0
+bgShade.Active = false
+bgShade.Parent = main
+corner(bgShade, 18)
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, -20, 0, 46)
+topBar.Position = UDim2.fromOffset(10, 10)
+topBar.BackgroundColor3 = Color3.fromRGB(20, 22, 32)
+topBar.BackgroundTransparency = 0.25
+topBar.BorderSizePixel = 0
+topBar.Active = false
+topBar.Parent = main
+corner(topBar, 13)
+stroke(topBar, Color3.fromRGB(255, 195, 110), 1.2, 0.55)
+
+local title = Instance.new("TextLabel")
+title.Position = UDim2.fromOffset(12, 4)
+title.Size = UDim2.new(1, -50, 0, 20)
+title.BackgroundTransparency = 1
+title.Text = "LOIDZ // MINIMAL"
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.fromRGB(255, 246, 232)
+title.TextSize = 16
+title.Font = Enum.Font.Code
+title.Parent = topBar
+
+local sub = Instance.new("TextLabel")
+sub.Position = UDim2.fromOffset(12, 24)
+sub.Size = UDim2.new(1, -50, 0, 16)
+sub.BackgroundTransparency = 1
+sub.Text = "IDLE // DRAG"
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.TextColor3 = Color3.fromRGB(255, 180, 75)
+sub.TextSize = 9
+sub.Font = Enum.Font.Code
+sub.Parent = topBar
+
+local closeX = Instance.new("TextButton")
+closeX.Size = UDim2.fromOffset(28, 28)
+closeX.Position = UDim2.new(1, -34, 0.5, -14)
+closeX.Text = "X"
+closeX.TextSize = 12
+closeX.Font = Enum.Font.Code
+closeX.TextColor3 = Color3.fromRGB(255, 180, 180)
+closeX.BackgroundColor3 = Color3.fromRGB(72, 20, 30)
+closeX.BorderSizePixel = 0
+closeX.Parent = topBar
+corner(closeX, 9)
+stroke(closeX, Color3.fromRGB(255, 100, 120), 1.2, 0.25)
+
+local function pillBtn(parent, text, pos, size, bg, edge)
+	local b = Instance.new("TextButton")
+	b.Position = pos; b.Size = size; b.Text = text
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.TextSize = 11; b.Font = Enum.Font.Code
+	b.BackgroundColor3 = bg; b.BorderSizePixel = 0
+	b.AutoButtonColor = false; b.Parent = parent
+	corner(b, 11)
+	local s = stroke(b, edge, 1.4, 0.22)
+	b.MouseButton1Click:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.07), { BackgroundColor3 = bg:Lerp(Color3.new(1,1,1), 0.25) }):Play()
+		task.delay(0.09, function()
+			if b.Parent then
+				TweenService:Create(b, TweenInfo.new(0.14), { BackgroundColor3 = bg }):Play()
+			end
+		end)
+	end)
+	return b, s
+end
+
+local function makeToggle(label, y, color, cb)
+	local btn = Instance.new("TextButton")
+	btn.Position = UDim2.fromOffset(12, y)
+	btn.Size = UDim2.new(1, -24, 0, 40)
+	btn.Font = Enum.Font.Code
+	btn.TextSize = 11
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Parent = main
+	corner(btn, 11)
+	local state = false
+	local function upd()
+		btn.Text = label .. " : " .. (state and "ON" or "OFF")
+		btn.TextColor3 = state and Color3.new(1,1,1) or Color3.fromRGB(200, 200, 220)
+		btn.BackgroundColor3 = state and color or Color3.fromRGB(30, 28, 52)
+	end
+	upd()
+	local s = stroke(btn, Color3.fromRGB(120, 120, 150), 1.3, 0.3)
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		local bg = state and color or Color3.fromRGB(30, 28, 52)
+		local edge = state and color or Color3.fromRGB(120, 120, 150)
+		TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = bg }):Play()
+		TweenService:Create(s, TweenInfo.new(0.12), { Color = edge }):Play()
+		upd()
+		if cb then cb(state) end
+	end)
+end
+
+local CAM_OFF = Color3.fromRGB(24, 32, 50)
+local CAM_ON = Color3.fromRGB(16, 138, 112)
+local LOCK_OFF = Color3.fromRGB(68, 20, 36)
+local LOCK_ON = Color3.fromRGB(215, 36, 76)
+
+local camBtn = pillBtn(main, "CAMLOCK : OFF", UDim2.fromOffset(12, 64), UDim2.new(1, -24, 0, 36), CAM_OFF, Color3.fromRGB(95, 225, 255))
+
+local speedPanel = Instance.new("Frame")
+speedPanel.Position = UDim2.fromOffset(12, 106)
+speedPanel.Size = UDim2.new(1, -24, 0, 76)
+speedPanel.BackgroundColor3 = Color3.fromRGB(18, 20, 30)
+speedPanel.BackgroundTransparency = 0.28
+speedPanel.BorderSizePixel = 0
+speedPanel.Active = false
+speedPanel.Parent = main
+corner(speedPanel, 12)
+stroke(speedPanel, Color3.fromRGB(255, 195, 110), 1.1, 0.55)
+
+local speedLbl = Instance.new("TextLabel")
+speedLbl.Position = UDim2.fromOffset(10, 4)
+speedLbl.Size = UDim2.new(1, -20, 0, 14)
+speedLbl.BackgroundTransparency = 1
+speedLbl.Text = "WALKSPEED // +1 = +5"
+speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+speedLbl.TextColor3 = Color3.fromRGB(220, 225, 238)
+speedLbl.TextSize = 9
+speedLbl.Font = Enum.Font.Code
+speedLbl.Parent = speedPanel
+
+local minus = pillBtn(speedPanel, "-", UDim2.fromOffset(10, 28), UDim2.fromOffset(62, 38), Color3.fromRGB(78, 30, 24), Color3.fromRGB(255, 135, 85))
+minus.TextSize = 20
+
+local speedBox = Instance.new("TextLabel")
+speedBox.Position = UDim2.fromOffset(76, 28)
+speedBox.Size = UDim2.fromOffset(114, 38)
+speedBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
+speedBox.Text = tostring(speed)
+speedBox.TextColor3 = Color3.fromRGB(255, 225, 160)
+speedBox.TextSize = 18
+speedBox.Font = Enum.Font.Code
+speedBox.Parent = speedPanel
+corner(speedBox, 10)
+stroke(speedBox, Color3.fromRGB(255, 180, 75), 1.4, 0.2)
+
+local plus = pillBtn(speedPanel, "+", UDim2.fromOffset(194, 28), UDim2.fromOffset(62, 38), Color3.fromRGB(22, 74, 48), Color3.fromRGB(105, 250, 170))
+plus.TextSize = 20
+
+local lockBtn, lockStroke = pillBtn(main, "LOCK TARGET", UDim2.fromOffset(12, 188), UDim2.new(0.66, -16, 0, 38), LOCK_OFF, Color3.fromRGB(255, 95, 135))
+local hideBtn = pillBtn(main, "HIDE", UDim2.new(0.66, 4, 0, 188), UDim2.new(0.34, -16, 0, 38), Color3.fromRGB(34, 28, 54), Color3.fromRGB(190, 165, 255))
+
+makeToggle("FPS BOOST", 234, Color3.fromRGB(95, 255, 210), function(s)
+	fpsBoostEnabled = s
+	pcall(function()
+		if fpsBoostEnabled then
+			settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+		else
+			settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+		end
+	end)
+end)
+
+makeToggle("FULLBRIGHT", 280, Color3.fromRGB(255, 230, 100), function(s)
+	fullbrightEnabled = s
+	local lighting = game:GetService("Lighting")
+	if s then
+		if not savedLighting then
+			savedLighting = {
+				Brightness = lighting.Brightness, ClockTime = lighting.ClockTime,
+				Ambient = lighting.Ambient, OutdoorAmbient = lighting.OutdoorAmbient,
+				FogEnd = lighting.FogEnd, GlobalShadows = lighting.GlobalShadows,
+			}
+		end
+		pcall(function()
+			lighting.Brightness = 2
+			lighting.ClockTime = 14
+			lighting.Ambient = Color3.fromRGB(180, 180, 180)
+			lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 180)
+			lighting.FogEnd = 100000
+			lighting.GlobalShadows = false
+		end)
+	elseif savedLighting then
+		pcall(function()
+			lighting.Brightness = savedLighting.Brightness
+			lighting.ClockTime = savedLighting.ClockTime
+			lighting.Ambient = savedLighting.Ambient
+			lighting.OutdoorAmbient = savedLighting.OutdoorAmbient
+			lighting.FogEnd = savedLighting.FogEnd
+			lighting.GlobalShadows = savedLighting.GlobalShadows
+		end)
+		savedLighting = nil
+	end
+end)
+
+makeToggle("HITBOX", 326, Color3.fromRGB(255, 85, 105), function(s)
+	hitboxEnabled = s
+	if not s then
+		for _, p in ipairs(Players:GetPlayers()) do
+			local char = p.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				pcall(function() hrp.Size = Vector3.new(2, 2, 1); hrp.Transparency = 1 end)
+			end
+		end
+	end
+end)
+
+local menuToggle = Instance.new("TextButton")
+menuToggle.Size = UDim2.fromOffset(104, 42)
+menuToggle.Position = UDim2.new(0, 16, 0.5, -21)
+menuToggle.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+menuToggle.BorderSizePixel = 0
+menuToggle.AutoButtonColor = false
+menuToggle.Text = "LOIDZ"
+menuToggle.TextColor3 = Color3.fromRGB(255, 225, 160)
+menuToggle.TextSize = 12
+menuToggle.Font = Enum.Font.Code
+menuToggle.ZIndex = 20
+menuToggle.Parent = gui
+corner(menuToggle, 14)
+stroke(menuToggle, Color3.fromRGB(255, 180, 75), 1.5, 0.15)
+
+local lockDock = Instance.new("Frame")
+lockDock.Size = UDim2.fromOffset(132, 50)
+lockDock.Position = UDim2.new(1, -150, 1, -118)
+lockDock.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+lockDock.BorderSizePixel = 0
+lockDock.ZIndex = 20
+lockDock.Parent = gui
+corner(lockDock, 16)
+local dockStroke = stroke(lockDock, Color3.fromRGB(255, 95, 135), 1.6, 0.15)
+
+local lockDragHandle = Instance.new("TextLabel")
+lockDragHandle.Size = UDim2.fromOffset(30, 50)
+lockDragHandle.Position = UDim2.fromOffset(0, 0)
+lockDragHandle.BackgroundTransparency = 1
+lockDragHandle.Text = "::"
+lockDragHandle.TextColor3 = Color3.fromRGB(255, 180, 75)
+lockDragHandle.TextSize = 14
+lockDragHandle.Font = Enum.Font.Code
+lockDragHandle.ZIndex = 21
+lockDragHandle.Parent = lockDock
+
+local floatingLock = Instance.new("TextButton")
+floatingLock.Size = UDim2.new(1, -32, 1, -6)
+floatingLock.Position = UDim2.fromOffset(29, 3)
+floatingLock.Text = "LOCK"
+floatingLock.TextColor3 = Color3.new(1, 1, 1)
+floatingLock.TextSize = 13
+floatingLock.Font = Enum.Font.Code
+floatingLock.BackgroundColor3 = LOCK_OFF
+floatingLock.BorderSizePixel = 0
+floatingLock.AutoButtonColor = false
+floatingLock.ZIndex = 21
+floatingLock.Parent = lockDock
+corner(floatingLock, 13)
+
+local function makeDraggable(frame, handle)
+	local dragging, moved = false, false
+	local activeInput, startPos, startInput
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, false
+			activeInput = input
+			startInput, startPos = input.Position, frame.Position
+		end
+	end)
+	handle.InputEnded:Connect(function(input)
+		if input == activeInput then dragging = false; activeInput = nil end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == activeInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			if d.Magnitude > 8 then
+				moved = true
+				frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end
+	end)
+	return function() local r = moved; moved = false; return r end
+end
+
+makeDraggable(main, topBar)
+local menuDragged = makeDraggable(menuToggle, menuToggle)
+makeDraggable(lockDock, lockDragHandle)
+
+local function getHum(p) local c = p and p.Character; return c and c:FindFirstChildOfClass("Humanoid") end
+local function getRoot(p) local c = p and p.Character; return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart) end
+
+local function refreshStatus()
+	local tags = {}
+	if camEnabled then table.insert(tags, "CAM") end
+	if locked and target then
+		local nm = target.Name
+		if #nm > 10 then nm = string.sub(nm, 1, 10) .. ".." end
+		table.insert(tags, "LCK:" .. nm)
+	end
+	sub.Text = (#tags > 0 and table.concat(tags, " | ") or "IDLE") .. " // DRAG"
+end
+
+local function applySpeed()
+	local hum = getHum(LP)
+	local ws = math.clamp(speed * SPEED_MULTIPLIER, MIN_SPEED, MAX_SPEED)
+	if hum then
+		pcall(function()
+			if hum.WalkSpeed ~= ws then hum.WalkSpeed = ws end
+		end)
+	end
+	speedBox.Text = tostring(speed)
+end
+
+local function nearestPlayer()
+	local myRoot = getRoot(LP)
+	local best, dist = nil, math.huge
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP then
+			local h = getHum(p); local r = getRoot(p)
+			if h and r and h.Health > 0 then
+				if myRoot then
+					local d = (r.Position - myRoot.Position).Magnitude
+					if d <= lockRange and d < dist then best, dist = p, d end
+				else best = p; break end
+			end
+		end
+	end
+	return best
+end
+
+local function setLockUI(state, label)
+	lockBtn.Text = label or (state and "UNLOCK" or "LOCK TARGET")
+	lockBtn.BackgroundColor3 = state and LOCK_ON or LOCK_OFF
+	floatingLock.Text = label or (state and "UNLOCK" or "LOCK")
+	floatingLock.BackgroundColor3 = state and LOCK_ON or LOCK_OFF
+	dockStroke.Color = state and Color3.fromRGB(255, 210, 90) or Color3.fromRGB(255, 95, 135)
+	mainStroke.Color = state and Color3.fromRGB(255, 75, 115) or Color3.fromRGB(255, 180, 75)
+	refreshStatus()
+end
+
+local function unlock()
+	locked = false; target = nil
+	setLockUI(false)
+end
+
+local function lockNearest()
+	local found = nearestPlayer()
+	if not found then
+		unlock()
+		lockBtn.Text = "NO TGT"; floatingLock.Text = "NO TGT"
+		task.delay(1, function() if not locked then setLockUI(false) end end)
+		return
+	end
+	target = found; locked = true
+	setLockUI(true)
+end
+
+local function toggleLock()
+	if locked then unlock() else lockNearest() end
+end
+
+local function attachHold(btn, fn, interval)
+	local holding = false
+	btn.MouseButton1Down:Connect(function()
+		holding = true; fn()
+		task.spawn(function()
+			while holding do
+				task.wait(interval or 0.05)
+				if holding then fn() end
+			end
+		end)
+	end)
+	btn.MouseButton1Up:Connect(function() holding = false end)
+	btn.MouseLeave:Connect(function() holding = false end)
+end
+
+attachHold(minus, function()
+	speed = math.max(MIN_SPEED, speed - SPEED_STEP)
+	applySpeed()
+end, 0.05)
+
+attachHold(plus, function()
+	speed = math.min(math.floor(MAX_SPEED / SPEED_MULTIPLIER), speed + SPEED_STEP)
+	applySpeed()
+end, 0.05)
+
+lockBtn.MouseButton1Click:Connect(toggleLock)
+floatingLock.MouseButton1Click:Connect(toggleLock)
+
+camBtn.MouseButton1Click:Connect(function()
+	camEnabled = not camEnabled
+	camBtn.Text = camEnabled and "CAMLOCK : ON" or "CAMLOCK : OFF"
+	camBtn.BackgroundColor3 = camEnabled and CAM_ON or CAM_OFF
+	if not camEnabled then unlock() end
+	refreshStatus()
+end)
+
+closeX.MouseButton1Click:Connect(function() main.Visible = false end)
+hideBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+menuToggle.MouseButton1Click:Connect(function()
+	if menuDragged() then return end
+	main.Visible = not main.Visible
+end)
+
+LP.CharacterAdded:Connect(function()
+	task.defer(applySpeed)
+end)
+
+RunService.Stepped:Connect(function()
+	applySpeed()
+end)
+
+RunService.Heartbeat:Connect(function()
+	if hitboxEnabled then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP then
+				local char = p.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if hrp and hrp.Size ~= Vector3.new(HITBOX_SIZE, HITBOX_SIZE, HITBOX_SIZE) then
+					pcall(function()
+						hrp.Size = Vector3.new(HITBOX_SIZE, HITBOX_SIZE, HITBOX_SIZE)
+						hrp.Transparency = 0.7
+					end)
+				end
+			end
+		end
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	if not locked then return end
+	local tHum = getHum(target); local root = getRoot(target)
+	if not target or not target.Parent or not tHum or tHum.Health <= 0 or not root then
+		unlock(); return
+	end
+	if camEnabled and workspace.CurrentCamera then
+		local cam = workspace.CurrentCamera
+		local camPos = cam.CFrame.Position
+		local delta = root.Position - camPos
+		if delta.Magnitude > 0.5 then
+			local dir = delta.Unit
+			if dir.Y < -0.95 then dir = Vector3.new(dir.X, -0.95, dir.Z).Unit end
+			local want = CFrame.lookAt(camPos, camPos + dir)
+			cam.CFrame = cam.CFrame:Lerp(want, 0.75)
+		end
+	end
+end)
+
+applySpeed()
+refreshStatus()
